@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Student Dashboard | ProxyShield</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <!-- FingerprintJS — ensures fingerprint is always available -->
+    <script src="https://cdn.jsdelivr.net/npm/@fingerprintjs/fingerprintjs@3/dist/fp.min.js"></script>
+    <!-- HTML5 QR Code Scanner -->
+    <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
+</head>
+
+<body>
+
+    <nav class="navbar">
+        <div class="nav-brand">ProxyShield</div>
+        <div>
+            <span id="student-name" style="margin-right: 1rem;"></span>
+            <button class="btn btn-danger" onclick="logout()"
+                style="padding: 0.5rem 1rem; font-size: 0.875rem;">Logout</button>
+        </div>
+    </nav>
+
+    <div class="container mt-4 center-layout" style="align-items: flex-start; padding-top: 4rem;">
+        <div class="glass-panel text-center" style="max-width: 500px; width: 100%; padding: 2rem;">
+            <h2>Mark Attendance</h2>
+
+            <div id="alert-box" class="alert hidden"></div>
+
+            <div class="alert alert-success" id="device-status">
+                🔒 Device Binding Active — attendance can only be marked from your registered device.
+            </div>
+
+            <!-- Button starts disabled until fingerprint is ready -->
+            <button id="start-scan-btn" class="btn btn-full" style="font-size: 1.1rem; padding: 1rem;" disabled>
+                ⏳ Initialising…
+            </button>
+
+            <div id="reader-container" class="hidden mt-4">
+                <div id="reader"></div>
+                <button id="cancel-scan-btn" class="btn btn-danger mt-4">Cancel</button>
+            </div>
+
+            <div id="success-message" class="hidden mt-4">
+                <div class="alert alert-success" style="font-size: 1.25rem; font-weight: bold; padding: 2rem;">
+                    ✅ Attendance Marked Successfully!
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+    <script>
+        const jwtToken = localStorage.getItem('jwt_token');
+        if (!jwtToken || localStorage.getItem('user_role') !== 'student') {
+            window.location.href = '/login';
+        }
+
+        document.getElementById('student-name').textContent = 'Student: ' + localStorage.getItem('username');
+
+        function logout() {
+            localStorage.clear();
+            window.location.href = '/login';
+        }
+
+        function showAlert(msg, isError = false) {
+            const box = document.getElementById('alert-box');
+            box.textContent = msg;
+            box.className = `alert ${isError ? 'alert-error' : 'alert-success'} mb-4`;
+            box.classList.remove('hidden');
+        }
+
+        // ── Fingerprint helper ────────────────────────────────────
+        // Re-generates fingerprint if it's missing or stale in localStorage.
+        // This handles: direct navigation, incognito, cleared storage, etc.
+        async function ensureFingerprint() {
+            let fp = localStorage.getItem('device_fingerprint');
+            // Reject stale/invalid stored values
+            if (!fp || fp === 'undefined' || fp === 'null' || fp.length < 5) {
+                try {
+                    const fpLib = await FingerprintJS.load();
+                    const result = await fpLib.get();
+                    fp = result.visitorId;
+                    localStorage.setItem('device_fingerprint', fp);
+                } catch (e) {
+                    console.warn('FingerprintJS unavailable, will proceed without fingerprint.');
+                    fp = '';
+                }
+            }
+            return fp;
+        }
+
+        // Initialise fingerprint on page load, then enable the scan button
+        ensureFingerprint().then(() => {
+            const btn = document.getElementById('start-scan-btn');
+            btn.innerHTML = '📷 Scan QR Code';
+            btn.disabled = false;
+        });
+
+        let scannerInstance = null;
+
+        document.getElementById('start-scan-btn').addEventListener('click', () => {
+            document.getElementById('start-scan-btn').classList.add('hidden');
+            document.getElementById('alert-box').classList.add('hidden');
+            document.getElementById('reader-container').classList.remove('hidden');
+
+            scannerInstance = new Html5QrcodeScanner(
+                "reader",
+                { fps: 10, qrbox: { width: 250, height: 250 }, rememberLastUsedCamera: true },
+                /* verbose= */ false
+            );
+            scannerInstance.render(onScanSuccess, onScanError);
+        });
+
+        document.getElementById('cancel-scan-btn').addEventListener('click', () => {
+            if (scannerInstance) {
+                scannerInstance.clear().then(() => {
+                    document.getElementById('start-scan-btn').classList.remove('hidden');
+                    document.getElementById('reader-container').classList.add('hidden');
+                });
+            }
+        });
+
+        async function onScanSuccess(decodedText) {
+            // Stop scanner immediately to avoid duplicate submissions
+            if (scannerInstance) {
+                await scannerInstance.clear();
+                document.getElementById('reader-container').classList.add('hidden');
+            }
+
+            // Always fetch latest fingerprint before submitting
+            const deviceFingerprint = await ensureFingerprint();
+
+            // IMPORTANT: trim whitespace — html5-qrcode can append newlines/spaces
+            const cleanToken = decodedText.trim();
+
+            showAlert("Submitting attendance…", false);
+
+            try {
+                const res = await fetch('/api/student/attendance/mark', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + jwtToken
+                    },
+                    body: JSON.stringify({
+                        qr_token: cleanToken,
+                        fingerprint: deviceFingerprint
+                    })
+                });
+
+                const data = await res.json();
+                document.getElementById('alert-box').classList.add('hidden');
+
+                if (res.ok) {
+                    document.getElementById('success-message').classList.remove('hidden');
+                    if (data.message.includes('already')) {
+                        showAlert("ℹ️ " + data.message, false);
+                    }
+                } else {
+                    // Show the EXACT server error so we know what went wrong
+                    showAlert("❌ " + data.message, true);
+                    document.getElementById('start-scan-btn').classList.remove('hidden');
+                }
+
+            } catch (e) {
+                showAlert("❌ Network Error: Could not reach the server.", true);
+                document.getElementById('start-scan-btn').classList.remove('hidden');
+            }
+        }
+
+        function onScanError() {
+            // Continuous scan noise — ignore silently
+        }
+    </script>
+</body>
+
+</html>
